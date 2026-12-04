@@ -1,21 +1,129 @@
-# Checks every push and pull request: install, typecheck and build.
-# Deployment itself is done by Hostinger, which builds and restarts the app on every push to main.
-name: CI
+# Every push and pull request is tested. A push to main that passes the tests is then deployed
+# to Hostinger (api.pdfgold.com), so untested code never reaches the live server.
+name: CI/CD
 
 on:
   push:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push waits instead of cancelling a deploy halfway.
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The GitHub connection Hostinger uses to clone this repository (hPanel → Git).
+  HOSTINGER_GIT_INSTALLATION: 01a23fd1-4bc4-718d-8e3b-db17d92a56ef
+  LIVE_URL: https://api.pdfgold.com
+
 jobs:
-  build:
+  test:
+    name: test
     runs-on: ubuntu-latest
+    services:
+      # A throwaway database for the integration tests.
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: gym_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit and integration tests
+        run: npm test
+        env:
+          INTEGRATION: '1'
+          DB_HOST: 127.0.0.1
+          DB_PORT: '3306'
+          DB_USER: root
+          DB_PASSWORD: root
+          DB_NAME: gym_test
+          UPLOADS_DIR: ${{ runner.temp }}/uploads
+      - name: Production build
+        run: npm run build
+
+  deploy:
+    name: deploy
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      API: https://developers.hostinger.com/api/hosting/v1/accounts/u359302586/websites/api.pdfgold.com
+      HOSTINGER_API_TOKEN: ${{ secrets.HOSTINGER_API_TOKEN }}
+    steps:
+      - name: Check the Hostinger token
+        run: |
+          if [ -z "$HOSTINGER_API_TOKEN" ]; then
+            echo "::error::Add the repository secret HOSTINGER_API_TOKEN (hPanel → Profile → API) to deploy."
+            exit 1
+          fi
+
+      - name: Start the Hostinger build
+        id: start
+        run: |
+          body=$(jq -n \
+            --arg owner "${GITHUB_REPOSITORY%%/*}" \
+            --arg repo "${GITHUB_REPOSITORY#*/}" \
+            --arg branch "$GITHUB_REF_NAME" \
+            --arg install "$HOSTINGER_GIT_INSTALLATION" \
+            '{source_type: "git", source_options: {owner: $owner, repository: $repo, branch: $branch, installation_uuid: $install}}')
+          response=$(curl -sS --fail-with-body -X POST "$API/nodejs/builds" \
+            -H "Authorization: Bearer $HOSTINGER_API_TOKEN" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json" \
+            -d "$body")
+          uuid=$(echo "$response" | jq -r '.uuid // .data.uuid // empty')
+          if [ -z "$uuid" ]; then
+            echo "::error::Hostinger did not return a build id: $response"
+            exit 1
+          fi
+          echo "Build $uuid started for $GITHUB_SHA"
+          echo "uuid=$uuid" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the build to finish
+        run: |
+          for i in $(seq 1 60); do
+            response=$(curl -sS --fail-with-body "$API/nodejs/builds/${{ steps.start.outputs.uuid }}" \
+              -H "Authorization: Bearer $HOSTINGER_API_TOKEN" -H "Accept: application/json")
+            state=$(echo "$response" | jq -r '.state // .data.state // empty')
+            echo "Build state: $state"
+            case "$state" in
+              completed) exit 0 ;;
+              failed)
+                echo "::error::The Hostinger build failed. See hPanel → api.pdfgold.com → Deployments for the log."
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::The build did not finish within 10 minutes."
+          exit 1
+
+      - name: Check the live API
+        run: |
+          for i in $(seq 1 24); do
+            if curl -sf "$LIVE_URL/health" | jq -e '.status == "ok" and .database == "up"' > /dev/null; then
+              echo "$LIVE_URL is healthy"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$LIVE_URL/health did not report a healthy API after the deploy."
+          exit 1

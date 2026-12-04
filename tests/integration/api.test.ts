@@ -1,0 +1,132 @@
+/*
+ * End-to-end checks against a real MySQL database: the app is started on a free port and
+ * called over HTTP like the mobile app does. Runs only with INTEGRATION=1 (CI sets it, with a
+ * throwaway database), so it never touches a developer's own data by accident.
+ */
+import assert from 'node:assert/strict';
+import type { AddressInfo } from 'node:net';
+import { after, before, describe, it } from 'node:test';
+
+const enabled = process.env.INTEGRATION === '1';
+
+describe('API (integration)', { skip: !enabled && 'set INTEGRATION=1 with a test database' }, () => {
+  let base = '';
+  let close: () => Promise<void> = async () => {};
+  let token = '';
+  const email = `ci-${Date.now()}@example.com`;
+
+  const call = async (path: string, init: { method?: string; body?: unknown; auth?: boolean } = {}) => {
+    const res = await fetch(`${base}${path}`, {
+      method: init.method ?? 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init.auth === false || !token ? {} : { Authorization: `Bearer ${token}` }),
+      },
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null };
+  };
+
+  before(async () => {
+    const { runMigrations } = await import('../../src/db/migrate.js');
+    const { seedCatalog } = await import('../../src/db/seeds/catalog.js');
+    const { app } = await import('../../src/app/index.js');
+    const { pool } = await import('../../src/db/client/index.js');
+    await runMigrations();
+    await seedCatalog();
+    const server = app.listen(0);
+    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    close = async () => {
+      // Remove the test account; its profile, logs and photos rows go with it (ON DELETE CASCADE).
+      const { db } = await import('../../src/db/client/index.js');
+      const { users } = await import('../../src/db/schema/index.js');
+      const { eq } = await import('drizzle-orm');
+      await db.delete(users).where(eq(users.email, email));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await pool.end();
+    };
+  });
+
+  after(() => close());
+
+  it('reports a healthy database', async () => {
+    const res = await call('/health', { auth: false });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.database, 'up');
+  });
+
+  it('rejects protected routes without a token', async () => {
+    const res = await call('/api/v1/workouts', { auth: false });
+    assert.equal(res.status, 401);
+  });
+
+  it('signs up and logs in', async () => {
+    const reg = await call('/api/v1/auth/register', {
+      method: 'POST',
+      auth: false,
+      body: { fullName: 'CI Tester', email, password: 'Str0ngPass!' },
+    });
+    assert.equal(reg.status, 201);
+    assert.ok(reg.body.accessToken);
+
+    const login = await call('/api/v1/auth/login', { method: 'POST', auth: false, body: { email, password: 'Str0ngPass!' } });
+    assert.equal(login.status, 200);
+    token = login.body.accessToken;
+
+    const wrong = await call('/api/v1/auth/login', { method: 'POST', auth: false, body: { email, password: 'nope-nope' } });
+    assert.equal(wrong.status, 401);
+  });
+
+  it('returns the signed-in member', async () => {
+    const me = await call('/api/v1/users/me');
+    assert.equal(me.status, 200);
+    assert.equal(me.body.email, email);
+    assert.equal(me.body.avatarUrl, null);
+  });
+
+  it('lists the seeded gym workouts with their exercises', async () => {
+    const list = await call('/api/v1/workouts');
+    assert.equal(list.status, 200);
+    const upper = list.body.workouts.find((w: { name: string }) => w.name === 'Upper Body Power');
+    assert.ok(upper, 'Upper Body Power is in the catalog');
+
+    const detail = await call(`/api/v1/workouts/${upper.id}`);
+    assert.equal(detail.status, 200);
+    assert.ok(detail.body.exercises.length > 0);
+  });
+
+  it('stores a profile photo and serves it, and refuses non-images', async () => {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const saved = await call('/api/v1/users/me/avatar', { method: 'PUT', body: { image: png } });
+    assert.equal(saved.status, 200);
+    assert.match(saved.body.avatarUrl, /^\/uploads\/avatars\/.+\.png$/);
+    const file = await fetch(`${base}${saved.body.avatarUrl}`);
+    assert.equal(file.status, 200);
+    assert.equal(file.headers.get('content-type'), 'image/png');
+
+    const bad = await call('/api/v1/users/me/avatar', {
+      method: 'PUT',
+      body: { image: Buffer.from('not an image').toString('base64') },
+    });
+    assert.equal(bad.status, 400);
+
+    const removed = await call('/api/v1/users/me/avatar', { method: 'DELETE' });
+    assert.equal(removed.body.avatarUrl, null);
+  });
+
+  it('saves and lists body measurements', async () => {
+    const saved = await call('/api/v1/stats/measurements', {
+      method: 'POST',
+      body: { date: '2026-12-01', weightKg: 72.4, waistCm: 81 },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.body.entries[0].weightKg, 72.4);
+
+    const overview = await call('/api/v1/stats/overview?date=2026-12-04&tzOffset=0');
+    assert.equal(overview.status, 200);
+    assert.equal(overview.body.weightKg, 72.4);
+    assert.equal(overview.body.totalWorkouts, 0);
+  });
+});

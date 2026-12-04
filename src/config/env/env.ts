@@ -35,6 +35,9 @@ const envSchema = z.object({
   // TEMPORARY, for testing while the server cannot send email: new accounts start verified.
   // Turn off once email delivery is set up.
   AUTO_VERIFY_EMAIL: z.stringbool().default(false),
+
+  // Overrides the log level (default: info in production, debug elsewhere). Tests use "silent".
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).optional(),
   // Where uploaded files (profile photos) are stored. On hosting, point this outside the app
   // folder so a redeploy never deletes them. Default: ./uploads in the app folder.
   UPLOADS_DIR: z.string().optional(),
