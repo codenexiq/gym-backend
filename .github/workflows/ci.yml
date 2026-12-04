@@ -79,36 +79,48 @@ jobs:
       - name: Start the Hostinger build
         id: start
         run: |
-          body=$(jq -n \
-            --arg owner "${GITHUB_REPOSITORY%%/*}" \
-            --arg repo "${GITHUB_REPOSITORY#*/}" \
-            --arg branch "$GITHUB_REF_NAME" \
-            --arg install "$HOSTINGER_GIT_INSTALLATION" \
-            '{source_type: "git", source_options: {owner: $owner, repository: $repo, branch: $branch, installation_uuid: $install}}')
-          response=$(curl -sS --fail-with-body -X POST "$API/nodejs/builds" \
-            -H "Authorization: Bearer $HOSTINGER_API_TOKEN" \
-            -H "Content-Type: application/json" \
-            -H "Accept: application/json" \
-            -d "$body")
-          uuid=$(echo "$response" | jq -r '.uuid // .data.uuid // empty')
+          # The API needs the build settings on every request; these match the site's saved ones.
+          body=$(jq -n             --arg owner "${GITHUB_REPOSITORY%%/*}"             --arg repo "${GITHUB_REPOSITORY#*/}"             --arg branch "$GITHUB_REF_NAME"             --arg install "$HOSTINGER_GIT_INSTALLATION"             '{
+              node_version: 22,
+              app_type: "express",
+              root_directory: null,
+              output_directory: null,
+              build_script: "build",
+              entry_file: "dist/server.js",
+              package_manager: "npm",
+              runtime: "node",
+              source_type: "git",
+              source_options: {owner: $owner, repository: $repo, branch: $branch, installation_uuid: $install}
+            }')
+          status=$(curl -sS -o response.json -w "%{http_code}" -X POST "$API/nodejs/builds"             -H "Authorization: Bearer $HOSTINGER_API_TOKEN"             -H "Content-Type: application/json"             -H "Accept: application/json"             -d "$body")
+          if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
+            echo "::error::Hostinger refused the build (HTTP $status): $(cat response.json)"
+            exit 1
+          fi
+          uuid=$(jq -r '.uuid // .data.uuid // empty' response.json)
           if [ -z "$uuid" ]; then
-            echo "::error::Hostinger did not return a build id: $response"
+            echo "::error::Hostinger did not return a build id: $(cat response.json)"
             exit 1
           fi
           echo "Build $uuid started for $GITHUB_SHA"
           echo "uuid=$uuid" >> "$GITHUB_OUTPUT"
 
       - name: Wait for the build to finish
+        env:
+          BUILD: ${{ steps.start.outputs.uuid }}
         run: |
+          auth=(-H "Authorization: Bearer $HOSTINGER_API_TOKEN" -H "Accept: application/json")
           for i in $(seq 1 60); do
-            response=$(curl -sS --fail-with-body "$API/nodejs/builds/${{ steps.start.outputs.uuid }}" \
-              -H "Authorization: Bearer $HOSTINGER_API_TOKEN" -H "Accept: application/json")
-            state=$(echo "$response" | jq -r '.state // .data.state // empty')
-            echo "Build state: $state"
+            state=$(curl -sS "${auth[@]}" "$API/nodejs/builds/$BUILD" | jq -r '.state // .data.state // empty')
+            echo "Build state: ${state:-unknown}"
             case "$state" in
               completed) exit 0 ;;
               failed)
-                echo "::error::The Hostinger build failed. See hPanel → api.pdfgold.com → Deployments for the log."
+                echo "----- end of the build log -----"
+                curl -sS "${auth[@]}" "$API/nodejs/builds/$BUILD/logs" | jq -r '.logs // empty' | tail -n 40
+                echo "----- Hostinger's analysis -----"
+                curl -sS "${auth[@]}" "$API/nodejs/builds/$BUILD/analysis" | jq -r '.analysis, .solution' | sed 's/<[^>]*>//g'
+                echo "::error::The Hostinger build failed (see the log above)."
                 exit 1 ;;
             esac
             sleep 10
