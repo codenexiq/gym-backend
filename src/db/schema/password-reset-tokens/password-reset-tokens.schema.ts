@@ -12,6 +12,9 @@ export const passwordResetTokens = mysqlTable(
     tokenHash: char('token_hash', { length: 64 }).notNull(),
     expiresAt: datetime('expires_at', { mode: 'date' }).notNull(),
     usedAt: datetime('used_at', { mode: 'date' }),
+    // Set once the emailed code is confirmed: the row then holds the hash of a one-time reset
+    // ticket (not the code), which only the "new password" step accepts.
+    verifiedAt: datetime('verified_at', { mode: 'date' }),
     // Wrong guesses so far; the code stops working after a few.
     attempts: smallint('attempts', { unsigned: true }).notNull().default(0),
     createdAt: createdAt(),

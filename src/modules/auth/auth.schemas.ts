@@ -34,7 +34,8 @@ export const forgotPasswordSchema = z.object({ email });
 // The emailed 4-digit code, with the email it was sent to.
 const resetCode = z.string().regex(/^\d{4}$/, 'Enter the 4-digit code');
 export const verifyResetCodeSchema = z.object({ email, code: resetCode });
-export const resetPasswordSchema = z.object({ email, code: resetCode, password });
+// The one-time ticket returned by the code check, not the code itself.
+export const resetPasswordSchema = z.object({ email, resetToken: z.string().min(20).max(200), password });
 
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;

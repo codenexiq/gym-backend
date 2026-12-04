@@ -136,10 +136,23 @@ export async function logout(token: string): Promise<void> {
     .where(and(eq(refreshTokens.tokenHash, hashToken(token)), isNull(refreshTokens.revokedAt)));
 }
 
+/*
+ * One-time codes (email verification and password reset).
+ *
+ * Both kinds follow the same rules:
+ *  - 4 digits, stored only as a hash, valid for a few minutes;
+ *  - a new code at most once a minute and five times an hour per account;
+ *  - three wrong guesses use the code up and lock that account's codes for ten minutes.
+ * The routes add per-IP limits on top (see the OTP rate limiters).
+ */
 export const RESET_CODE_TTL_MINUTES = 15;
-const MAX_RESET_ATTEMPTS = 5;
-/** A new code (and email) at most this often per account, so nobody can flood an inbox. */
+export const VERIFICATION_CODE_TTL_MINUTES = 10;
+const RESET_TICKET_TTL_MINUTES = 10;
+const MAX_CODE_ATTEMPTS = 3;
+const CODE_LOCK_MINUTES = 10;
 const CODE_COOLDOWN_MS = 60 * 1000;
+const MAX_CODES_PER_HOUR = 5;
+const HOUR_MS = 60 * 60 * 1000;
 
 const newCode = () => String(randomInt(0, 10000)).padStart(4, '0'); // 4 digits, as in the design
 
@@ -150,52 +163,133 @@ function sameHash(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+const minutesUntil = (time: number) => Math.max(1, Math.ceil((time - Date.now()) / 60000));
+
+const incorrectCode = (left: number) =>
+  new HttpError(400, `Incorrect code. ${left} ${left === 1 ? 'try' : 'tries'} left.`, 'INCORRECT_CODE');
+const codeExpired = () =>
+  new HttpError(410, 'This code has expired or was already used. Request a new one.', 'CODE_EXPIRED');
+const codeLocked = (minutes: number) =>
+  new HttpError(
+    429,
+    `Too many incorrect codes. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`,
+    'CODE_LOCKED',
+  );
+
+type CodeRow = { createdAt: Date; usedAt: Date | null; attempts: number };
+
+/**
+ * Checks the account's recent codes (newest first) against the limits. Returns the reason a new
+ * code may not be sent or checked now, or null when everything is fine.
+ */
+function codeLimits(recent: CodeRow[]): { lockedMinutes?: number; waitMinutes?: number } | null {
+  const lockedAt = recent.find((row) => row.attempts >= MAX_CODE_ATTEMPTS && row.usedAt)?.usedAt;
+  const lockEnds = lockedAt ? lockedAt.getTime() + CODE_LOCK_MINUTES * 60000 : 0;
+  if (lockEnds > Date.now()) return { lockedMinutes: minutesUntil(lockEnds) };
+
+  const latest = recent[0];
+  if (latest && Date.now() - latest.createdAt.getTime() < CODE_COOLDOWN_MS) return { waitMinutes: 1 };
+
+  const lastHour = recent.filter((row) => Date.now() - row.createdAt.getTime() < HOUR_MS);
+  if (lastHour.length >= MAX_CODES_PER_HOUR) {
+    const oldest = lastHour[lastHour.length - 1]!;
+    return { waitMinutes: minutesUntil(oldest.createdAt.getTime() + HOUR_MS) };
+  }
+  return null;
+}
+
+/** The lock on an account's codes, if three wrong guesses happened in the last few minutes. */
+function lockedMinutes(recent: CodeRow[]): number | null {
+  const limits = codeLimits(recent);
+  return limits?.lockedMinutes ?? null;
+}
+
+const tooSoon = (minutes: number) =>
+  new HttpError(
+    429,
+    minutes <= 1
+      ? 'A code was just sent. Please wait a minute before asking for another.'
+      : `You've asked for several codes. Try again in ${minutes} minutes.`,
+    'TOO_MANY_REQUESTS',
+  );
+
+async function recentResetRows(userId: number) {
+  return db
+    .select()
+    .from(passwordResetTokens)
+    .where(and(eq(passwordResetTokens.userId, userId), gt(passwordResetTokens.createdAt, new Date(Date.now() - HOUR_MS))))
+    .orderBy(desc(passwordResetTokens.createdAt));
+}
+
 /**
  * Creates a reset code for the account with this email. Returns null when there is no such
- * account, or when a code was sent less than a minute ago; the caller answers the same either
- * way, so it never reveals whether an email is registered.
+ * account or a limit applies; the caller answers the same either way, so it never reveals
+ * whether an email is registered.
  */
 export async function requestPasswordReset(
   email: string,
 ): Promise<{ code: string; email: string; name: string } | null> {
   const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
   if (!user) return null;
-
-  const [latest] = await db
-    .select({ createdAt: passwordResetTokens.createdAt })
-    .from(passwordResetTokens)
-    .where(eq(passwordResetTokens.userId, user.id))
-    .orderBy(desc(passwordResetTokens.createdAt))
-    .limit(1);
-  if (latest && Date.now() - latest.createdAt.getTime() < CODE_COOLDOWN_MS) return null;
+  if (codeLimits(await recentResetRows(user.id))) return null;
 
   const code = newCode();
-  const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MINUTES * 60 * 1000);
-
-  // Invalidate any earlier unused codes, then store only the hash of the new one.
+  // Invalidate any earlier unused codes and tickets, then store only the hash of the new code.
   await db
     .update(passwordResetTokens)
     .set({ usedAt: new Date() })
     .where(and(eq(passwordResetTokens.userId, user.id), isNull(passwordResetTokens.usedAt)));
-
   await db.insert(passwordResetTokens).values({
     userId: user.id,
     tokenHash: hashToken(code),
-    expiresAt,
+    expiresAt: new Date(Date.now() + RESET_CODE_TTL_MINUTES * 60000),
   });
-
   return { code, email: user.email, name: user.fullName };
 }
 
-const invalidResetCode = () => unauthorized('Invalid or expired code. Please request a new one.');
-
 /**
- * Finds the member's active reset code and checks it. A wrong code counts as a guess, and the
- * code stops working after a few, so the 10,000 possible codes cannot be tried one by one.
+ * Step 2 of "Forgot password": checks the emailed code and swaps it for a one-time reset ticket.
+ * The code is used up on the spot, so going back can never reuse it; only the ticket, valid for
+ * a few minutes, can set the new password.
  */
-async function checkResetCodeRow(email: string, code: string) {
+export async function verifyResetCode(email: string, code: string): Promise<{ resetToken: string }> {
   const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
-  if (!user) throw invalidResetCode();
+  if (!user) throw codeExpired();
+
+  const recent = await recentResetRows(user.id);
+  const locked = lockedMinutes(recent);
+  if (locked) throw codeLocked(locked);
+
+  const row = recent.find((r) => !r.usedAt && !r.verifiedAt && r.expiresAt > new Date());
+  if (!row) throw codeExpired();
+
+  if (!sameHash(row.tokenHash, hashToken(code))) {
+    const attempts = row.attempts + 1;
+    if (attempts >= MAX_CODE_ATTEMPTS) {
+      await db.update(passwordResetTokens).set({ attempts, usedAt: new Date() }).where(eq(passwordResetTokens.id, row.id));
+      throw codeLocked(CODE_LOCK_MINUTES);
+    }
+    await db.update(passwordResetTokens).set({ attempts }).where(eq(passwordResetTokens.id, row.id));
+    throw incorrectCode(MAX_CODE_ATTEMPTS - attempts);
+  }
+
+  const resetToken = generateRefreshToken();
+  await db
+    .update(passwordResetTokens)
+    .set({
+      tokenHash: hashToken(resetToken),
+      verifiedAt: new Date(),
+      attempts: 0,
+      expiresAt: new Date(Date.now() + RESET_TICKET_TTL_MINUTES * 60000),
+    })
+    .where(eq(passwordResetTokens.id, row.id));
+  return { resetToken };
+}
+
+/** Step 3: sets the new password with the ticket from step 2, once. Also logs out all devices. */
+export async function resetPassword(email: string, resetToken: string, newPassword: string): Promise<void> {
+  const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+  if (!user) throw codeExpired();
 
   const [row] = await db
     .select()
@@ -209,36 +303,13 @@ async function checkResetCodeRow(email: string, code: string) {
     )
     .orderBy(desc(passwordResetTokens.createdAt))
     .limit(1);
-  if (!row || row.attempts >= MAX_RESET_ATTEMPTS) throw invalidResetCode();
-
-  if (!sameHash(row.tokenHash, hashToken(code))) {
-    const attempts = row.attempts + 1;
-    await db
-      .update(passwordResetTokens)
-      .set({ attempts, ...(attempts >= MAX_RESET_ATTEMPTS ? { usedAt: new Date() } : {}) })
-      .where(eq(passwordResetTokens.id, row.id));
-    throw attempts >= MAX_RESET_ATTEMPTS
-      ? unauthorized('Too many wrong codes. Please request a new one.')
-      : unauthorized('Incorrect code. Please try again.');
+  if (!row || !row.verifiedAt || !sameHash(row.tokenHash, hashToken(resetToken))) {
+    throw new HttpError(410, 'This reset has expired. Please start again.', 'CODE_EXPIRED');
   }
-  return { user, row };
-}
-
-/** Checks a reset code without using it, so the app can confirm it before asking for a password. */
-export async function verifyResetCode(email: string, code: string): Promise<void> {
-  await checkResetCodeRow(email, code);
-}
-
-/** Checks the emailed code for that account and sets the new password. Also logs out all devices. */
-export async function resetPassword(email: string, code: string, newPassword: string): Promise<void> {
-  const { user, row } = await checkResetCodeRow(email, code);
 
   const passwordHash = await hashPassword(newPassword);
   await db.update(users).set({ passwordHash }).where(eq(users.id, user.id));
-  await db
-    .update(passwordResetTokens)
-    .set({ usedAt: new Date() })
-    .where(eq(passwordResetTokens.id, row.id));
+  await db.update(passwordResetTokens).set({ usedAt: new Date() }).where(eq(passwordResetTokens.id, row.id));
   // Force re-login everywhere after a password change.
   await db
     .update(refreshTokens)
@@ -246,18 +317,25 @@ export async function resetPassword(email: string, code: string, newPassword: st
     .where(and(eq(refreshTokens.userId, user.id), isNull(refreshTokens.revokedAt)));
 }
 
-export const VERIFICATION_CODE_TTL_MINUTES = 10;
-const MAX_VERIFICATION_ATTEMPTS = 5;
-
 async function requireUserByPublicId(publicId: string): Promise<typeof users.$inferSelect> {
   const [user] = await db.select().from(users).where(eq(users.publicId, publicId)).limit(1);
   if (!user) throw unauthorized('Account not found');
   return user;
 }
 
+async function recentVerificationRows(userId: number) {
+  return db
+    .select()
+    .from(emailVerificationCodes)
+    .where(
+      and(eq(emailVerificationCodes.userId, userId), gt(emailVerificationCodes.createdAt, new Date(Date.now() - HOUR_MS))),
+    )
+    .orderBy(desc(emailVerificationCodes.createdAt));
+}
+
 /**
- * Creates a 4-digit email verification code for the "Check your inbox" screen and returns it with
- * the address, so the caller can email it. Null when the email is already verified.
+ * Creates a 4-digit email verification code and returns it with the address, so the caller can
+ * email it. Null when the email is already verified.
  */
 export async function sendEmailVerification(
   publicId: string,
@@ -265,32 +343,21 @@ export async function sendEmailVerification(
   const user = await requireUserByPublicId(publicId);
   if (user.emailVerifiedAt) return null; // Already verified; nothing to send.
 
-  const [latest] = await db
-    .select({ createdAt: emailVerificationCodes.createdAt })
-    .from(emailVerificationCodes)
-    .where(eq(emailVerificationCodes.userId, user.id))
-    .orderBy(desc(emailVerificationCodes.createdAt))
-    .limit(1);
-  if (latest && Date.now() - latest.createdAt.getTime() < CODE_COOLDOWN_MS) {
-    throw new HttpError(429, 'A code was just sent. Please wait a minute before asking for another.');
-  }
+  const limits = codeLimits(await recentVerificationRows(user.id));
+  if (limits?.lockedMinutes) throw codeLocked(limits.lockedMinutes);
+  if (limits?.waitMinutes) throw tooSoon(limits.waitMinutes);
 
   const code = newCode();
-  const expiresAt = new Date(Date.now() + VERIFICATION_CODE_TTL_MINUTES * 60 * 1000);
-
   // Invalidate earlier unused codes, then store only the hash of the new one.
   await db
     .update(emailVerificationCodes)
     .set({ usedAt: new Date() })
-    .where(
-      and(eq(emailVerificationCodes.userId, user.id), isNull(emailVerificationCodes.usedAt)),
-    );
+    .where(and(eq(emailVerificationCodes.userId, user.id), isNull(emailVerificationCodes.usedAt)));
   await db.insert(emailVerificationCodes).values({
     userId: user.id,
     codeHash: hashToken(code),
-    expiresAt,
+    expiresAt: new Date(Date.now() + VERIFICATION_CODE_TTL_MINUTES * 60000),
   });
-
   return { code, email: user.email, name: user.fullName };
 }
 
@@ -299,34 +366,26 @@ export async function verifyEmail(publicId: string, code: string): Promise<void>
   const user = await requireUserByPublicId(publicId);
   if (user.emailVerifiedAt) return; // Idempotent: already verified.
 
-  const [row] = await db
-    .select()
-    .from(emailVerificationCodes)
-    .where(
-      and(
-        eq(emailVerificationCodes.userId, user.id),
-        isNull(emailVerificationCodes.usedAt),
-        gt(emailVerificationCodes.expiresAt, new Date()),
-      ),
-    )
-    .limit(1);
+  const recent = await recentVerificationRows(user.id);
+  const locked = lockedMinutes(recent);
+  if (locked) throw codeLocked(locked);
 
-  if (!row) throw badRequest('No active code. Please request a new one.');
-  if (row.attempts >= MAX_VERIFICATION_ATTEMPTS) {
-    throw badRequest('Too many attempts. Please request a new code.');
+  const row = recent.find((r) => !r.usedAt && r.expiresAt > new Date());
+  if (!row) throw codeExpired();
+
+  if (!sameHash(row.codeHash, hashToken(code))) {
+    const attempts = row.attempts + 1;
+    if (attempts >= MAX_CODE_ATTEMPTS) {
+      await db
+        .update(emailVerificationCodes)
+        .set({ attempts, usedAt: new Date() })
+        .where(eq(emailVerificationCodes.id, row.id));
+      throw codeLocked(CODE_LOCK_MINUTES);
+    }
+    await db.update(emailVerificationCodes).set({ attempts }).where(eq(emailVerificationCodes.id, row.id));
+    throw incorrectCode(MAX_CODE_ATTEMPTS - attempts);
   }
 
-  if (row.codeHash !== hashToken(code)) {
-    await db
-      .update(emailVerificationCodes)
-      .set({ attempts: row.attempts + 1 })
-      .where(eq(emailVerificationCodes.id, row.id));
-    throw badRequest('Incorrect code. Please try again.');
-  }
-
-  await db
-    .update(emailVerificationCodes)
-    .set({ usedAt: new Date() })
-    .where(eq(emailVerificationCodes.id, row.id));
+  await db.update(emailVerificationCodes).set({ usedAt: new Date() }).where(eq(emailVerificationCodes.id, row.id));
   await db.update(users).set({ emailVerifiedAt: new Date() }).where(eq(users.id, user.id));
 }

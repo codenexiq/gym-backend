@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { authenticate, authRateLimiter, validate } from '../../middlewares/index.js';
+import { authenticate, authRateLimiter, otpSendLimiter, otpVerifyLimiter, validate } from '../../middlewares/index.js';
 import * as authController from './auth.controller.js';
 import {
   forgotPasswordSchema,
@@ -18,31 +18,32 @@ authRouter.post('/register', authRateLimiter, validate({ body: registerSchema })
 authRouter.post('/login', authRateLimiter, validate({ body: loginSchema }), authController.login);
 authRouter.post('/refresh', validate({ body: refreshSchema }), authController.refresh);
 authRouter.post('/logout', validate({ body: refreshSchema }), authController.logout);
+// One-time codes: per-IP limits for sending and for wrong codes, on top of the per-account limits.
 authRouter.post(
   '/forgot-password',
-  authRateLimiter,
+  otpSendLimiter,
   validate({ body: forgotPasswordSchema }),
   authController.forgotPassword,
 );
 authRouter.post(
   '/reset-password/verify-code',
-  authRateLimiter,
+  otpVerifyLimiter,
   validate({ body: verifyResetCodeSchema }),
   authController.verifyResetCode,
 );
 authRouter.post(
   '/reset-password',
-  authRateLimiter,
+  otpVerifyLimiter,
   validate({ body: resetPasswordSchema }),
   authController.resetPassword,
 );
 
 // Email verification (OTP) for the logged-in user.
-authRouter.post('/email/send-code', authenticate, authRateLimiter, authController.sendEmailVerification);
+authRouter.post('/email/send-code', authenticate, otpSendLimiter, authController.sendEmailVerification);
 authRouter.post(
   '/email/verify',
   authenticate,
-  authRateLimiter,
+  otpVerifyLimiter,
   validate({ body: verifyEmailSchema }),
   authController.verifyEmail,
 );

@@ -13,6 +13,8 @@ const defaults: Record<string, string> = {
   LOG_LEVEL: 'silent',
   // The tests make many wrong attempts on purpose to check the per-code lock-out.
   AUTH_RATE_LIMIT: '1000',
+  OTP_SEND_RATE_LIMIT: '1000',
+  OTP_VERIFY_RATE_LIMIT: '1000',
 };
 
 for (const [key, value] of Object.entries(defaults)) {

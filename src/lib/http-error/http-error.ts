@@ -1,11 +1,14 @@
 /** An error carrying an HTTP status. The error handler reads `status` and sends it to the client. */
 export class HttpError extends Error {
   readonly status: number;
+  /** Optional machine-readable reason the app can act on, e.g. INCORRECT_CODE. */
+  readonly code: string | undefined;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
+    this.code = code;
   }
 }
 

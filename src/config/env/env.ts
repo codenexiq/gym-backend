@@ -38,6 +38,10 @@ const envSchema = z.object({
 
   // Failed sign-in / code attempts allowed per IP per 15 minutes (tests raise it).
   AUTH_RATE_LIMIT: z.coerce.number().int().positive().default(10),
+  // Codes that may be requested per IP per 15 minutes (sign-up and password reset).
+  OTP_SEND_RATE_LIMIT: z.coerce.number().int().positive().default(5),
+  // Wrong codes allowed per IP per 15 minutes, across all accounts.
+  OTP_VERIFY_RATE_LIMIT: z.coerce.number().int().positive().default(10),
 
   // Outgoing email (verification and password-reset codes). Leave SMTP_HOST empty to disable
   // sending; development then returns the code in the API response instead.

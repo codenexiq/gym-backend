@@ -80,67 +80,88 @@ describe('API (integration)', { skip: !enabled && 'set INTEGRATION=1 with a test
     assert.equal(wrong.status, 401);
   });
 
-  it('emails a verification code that verifies the account', async () => {
+  /** The 4-digit code in the newest email to `to` (taken from its subject line). */
+  const lastCode = async (to: string) => {
     const { testOutbox } = await import('../../src/lib/mailer/index.js');
+    // Reset emails are sent in the background; give them a moment.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const mail = testOutbox.findLast((m) => m.to === to);
+    assert.ok(mail, `an email was sent to ${to}`);
+    const code = mail.subject.match(/^(\d{4}) /)?.[1];
+    assert.ok(code && mail.text.includes(code) && mail.html.includes(code));
+    return code;
+  };
+  const otherThan = (code: string) => (code === '0000' ? '1111' : '0000');
+
+  it('emails a verification code that verifies the account', async () => {
     const sent = await call('/api/v1/auth/email/send-code', { method: 'POST' });
     assert.equal(sent.status, 200);
     assert.equal(sent.body.devCode, undefined, 'the code is never returned when it is emailed');
-
-    const mail = testOutbox.findLast((m) => m.to === email);
-    assert.ok(mail, 'a verification email was sent');
-    const code = mail.subject.match(/^(\d{4}) /)?.[1];
-    assert.ok(code && mail.text.includes(code) && mail.html.includes(code));
+    const code = await lastCode(email);
 
     const again = await call('/api/v1/auth/email/send-code', { method: 'POST' });
     assert.equal(again.status, 429, 'a new code needs a short wait');
+    assert.equal(again.body.code, 'TOO_MANY_REQUESTS');
 
-    const wrong = await call('/api/v1/auth/email/verify', { method: 'POST', body: { code: code === '0000' ? '1111' : '0000' } });
+    const wrong = await call('/api/v1/auth/email/verify', { method: 'POST', body: { code: otherThan(code) } });
     assert.equal(wrong.status, 400);
+    assert.equal(wrong.body.code, 'INCORRECT_CODE');
+    assert.match(wrong.body.error, /2 tries left/);
+
     const ok = await call('/api/v1/auth/email/verify', { method: 'POST', body: { code } });
     assert.equal(ok.status, 200);
+    const me = await call('/api/v1/users/me');
+    assert.equal(me.body.emailVerified, true);
   });
 
-  it('resets the password with the emailed code', async () => {
-    const { testOutbox } = await import('../../src/lib/mailer/index.js');
-    const before = testOutbox.length;
+  it('resets the password: code, then a one-time ticket', async () => {
     const asked = await call('/api/v1/auth/forgot-password', { method: 'POST', auth: false, body: { email } });
     assert.equal(asked.status, 200);
     assert.equal(asked.body.devCode, undefined);
-    // Sent in the background; give it a moment.
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const mail = testOutbox.slice(before).find((m) => m.to === email);
-    assert.ok(mail, 'a reset email was sent');
-    const code = mail.subject.match(/^(\d{4}) /)![1];
+    const code = await lastCode(email);
 
-    // The app checks the code first (step 2), then asks for the new password (step 3).
-    const wrongCheck = await call('/api/v1/auth/reset-password/verify-code', {
+    const wrong = await call('/api/v1/auth/reset-password/verify-code', {
       method: 'POST',
       auth: false,
-      body: { email, code: code === '0000' ? '1111' : '0000' },
+      body: { email, code: otherThan(code) },
     });
-    assert.equal(wrongCheck.status, 401);
-    const check = await call('/api/v1/auth/reset-password/verify-code', { method: 'POST', auth: false, body: { email, code } });
-    assert.equal(check.status, 200, 'checking a code does not use it up');
+    assert.equal(wrong.body.code, 'INCORRECT_CODE');
+
+    const checked = await call('/api/v1/auth/reset-password/verify-code', { method: 'POST', auth: false, body: { email, code } });
+    assert.equal(checked.status, 200);
+    const resetToken: string = checked.body.resetToken;
+    assert.ok(resetToken && resetToken.length >= 20 && resetToken !== code);
+
+    // Going back to the code screen cannot reuse the code: it was swapped for the ticket.
+    const reused = await call('/api/v1/auth/reset-password/verify-code', { method: 'POST', auth: false, body: { email, code } });
+    assert.equal(reused.status, 410);
+    assert.equal(reused.body.code, 'CODE_EXPIRED');
+
+    const withCode = await call('/api/v1/auth/reset-password', {
+      method: 'POST',
+      auth: false,
+      body: { email, resetToken: `${code}${'0'.repeat(20)}`, password: 'N3wStr0ngPass!' },
+    });
+    assert.equal(withCode.status, 410, 'only the ticket sets a password');
 
     const reset = await call('/api/v1/auth/reset-password', {
       method: 'POST',
       auth: false,
-      body: { email, code, password: 'N3wStr0ngPass!' },
+      body: { email, resetToken, password: 'N3wStr0ngPass!' },
     });
     assert.equal(reset.status, 200);
+    const again = await call('/api/v1/auth/reset-password', {
+      method: 'POST',
+      auth: false,
+      body: { email, resetToken, password: 'An0therPass!' },
+    });
+    assert.equal(again.status, 410, 'a ticket works once');
 
     const oldLogin = await call('/api/v1/auth/login', { method: 'POST', auth: false, body: { email, password: 'Str0ngPass!' } });
     assert.equal(oldLogin.status, 401);
     const newLogin = await call('/api/v1/auth/login', { method: 'POST', auth: false, body: { email, password: 'N3wStr0ngPass!' } });
     assert.equal(newLogin.status, 200);
     token = newLogin.body.accessToken;
-
-    const reused = await call('/api/v1/auth/reset-password', {
-      method: 'POST',
-      auth: false,
-      body: { email, code, password: 'An0therPass!' },
-    });
-    assert.equal(reused.status, 401, 'a code works only once');
   });
 
   it('answers the same for unknown emails and sends nothing', async () => {
@@ -156,7 +177,7 @@ describe('API (integration)', { skip: !enabled && 'set INTEGRATION=1 with a test
     assert.equal(testOutbox.length, before);
   });
 
-  it('locks a reset code after five wrong guesses', async () => {
+  it('locks codes for ten minutes after three wrong guesses', async () => {
     const { testOutbox } = await import('../../src/lib/mailer/index.js');
     const victim = `ci-victim-${Date.now()}@example.com`;
     extraEmails.push(victim);
@@ -166,32 +187,26 @@ describe('API (integration)', { skip: !enabled && 'set INTEGRATION=1 with a test
       body: { fullName: 'CI Victim', email: victim, password: 'Str0ngPass!' },
     });
     await call('/api/v1/auth/forgot-password', { method: 'POST', auth: false, body: { email: victim } });
+    const code = await lastCode(victim);
+    const guess = (c: string) =>
+      call('/api/v1/auth/reset-password/verify-code', { method: 'POST', auth: false, body: { email: victim, code: c } });
+
+    assert.equal((await guess(otherThan(code))).body.code, 'INCORRECT_CODE');
+    assert.equal((await guess(otherThan(code))).body.code, 'INCORRECT_CODE');
+    const third = await guess(otherThan(code));
+    assert.equal(third.status, 429);
+    assert.equal(third.body.code, 'CODE_LOCKED');
+    assert.match(third.body.error, /10 minutes/);
+
+    const right = await guess(code);
+    assert.equal(right.body.code, 'CODE_LOCKED', 'even the right code is refused while locked');
+
+    // No new code can be sent while locked (the answer stays the same, but no email goes out).
+    const before = testOutbox.length;
+    const asked = await call('/api/v1/auth/forgot-password', { method: 'POST', auth: false, body: { email: victim } });
+    assert.equal(asked.status, 200);
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const code = testOutbox.findLast((m) => m.to === victim)!.subject.slice(0, 4);
-    const wrong = code === '0000' ? '1111' : '0000';
-
-    // The code only works with its own email address.
-    const otherEmail = await call('/api/v1/auth/reset-password', {
-      method: 'POST',
-      auth: false,
-      body: { email, code, password: 'Hack3dPass!!' },
-    });
-    assert.equal(otherEmail.status, 401);
-
-    for (let i = 0; i < 5; i += 1) {
-      const guess = await call('/api/v1/auth/reset-password', {
-        method: 'POST',
-        auth: false,
-        body: { email: victim, code: wrong, password: 'Hack3dPass!!' },
-      });
-      assert.equal(guess.status, 401);
-    }
-    const right = await call('/api/v1/auth/reset-password', {
-      method: 'POST',
-      auth: false,
-      body: { email: victim, code, password: 'Hack3dPass!!' },
-    });
-    assert.equal(right.status, 401, 'after five wrong guesses even the right code is refused');
+    assert.equal(testOutbox.length, before);
   });
 
   it('returns the signed-in member', async () => {

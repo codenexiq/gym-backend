@@ -1,1 +1,1 @@
-export { apiRateLimiter, authRateLimiter } from './rate-limiter.middleware.js';
+export { apiRateLimiter, authRateLimiter, otpSendLimiter, otpVerifyLimiter } from './rate-limiter.middleware.js';

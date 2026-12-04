@@ -56,12 +56,12 @@ export const forgotPassword: RequestHandler = async (req, res) => {
 };
 
 export const verifyResetCode: RequestHandler = async (req, res) => {
-  await authService.verifyResetCode(req.body.email, req.body.code);
-  res.json({ message: 'Code confirmed. Choose a new password.' });
+  const { resetToken } = await authService.verifyResetCode(req.body.email, req.body.code);
+  res.json({ message: 'Code confirmed. Choose a new password.', resetToken });
 };
 
 export const resetPassword: RequestHandler = async (req, res) => {
-  await authService.resetPassword(req.body.email, req.body.code, req.body.password);
+  await authService.resetPassword(req.body.email, req.body.resetToken, req.body.password);
   res.json({ message: 'Password updated. Please log in.' });
 };
 

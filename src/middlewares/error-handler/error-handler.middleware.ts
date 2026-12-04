@@ -7,5 +7,6 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, _next) => {
   // Do not leak internal error details in production.
   const message =
     status < 500 || !isProduction ? (err?.message ?? 'Error') : 'Internal server error';
-  res.status(status).json({ error: message });
+  const code = status < 500 && typeof err?.code === 'string' ? err.code : undefined;
+  res.status(status).json(code ? { error: message, code } : { error: message });
 };
