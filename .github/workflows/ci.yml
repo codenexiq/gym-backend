@@ -16,8 +16,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The GitHub connection Hostinger uses to clone this repository (hPanel → Git).
-  HOSTINGER_GIT_INSTALLATION: 01a23fd1-4bc4-718d-8e3b-db17d92a56ef
   LIVE_URL: https://api.pdfgold.com
 
 jobs:
@@ -76,11 +74,45 @@ jobs:
             exit 1
           fi
 
+      # Hostinger clones the repository through its GitHub connection (hPanel → Git). Its id
+      # changes whenever GitHub is reconnected, so it is looked up on every run.
+      - name: Find the Hostinger GitHub connection
+        id: git
+        run: |
+          status=$(curl -sS -o installations.json -w "%{http_code}" \
+            "https://developers.hostinger.com/api/hosting/v1/git/installations" \
+            -H "Authorization: Bearer $HOSTINGER_API_TOKEN" -H "Accept: application/json")
+          if [ "$status" != "200" ]; then
+            echo "::error::Could not list Hostinger's Git connections (HTTP $status): $(cat installations.json)"
+            exit 1
+          fi
+          owner="${GITHUB_REPOSITORY%%/*}"
+          uuid=$(jq -r --arg owner "$owner" '
+            (if type == "array" then . else (.data // []) end)
+            | map(select(.provider == "github" and (.account_login | ascii_downcase) == ($owner | ascii_downcase)))
+            | sort_by(.created_at // "") | reverse
+            | (map(select(.status == "active")) + .)
+            | .[0].uuid // empty' installations.json)
+          if [ -z "$uuid" ]; then
+            echo "::error::No Hostinger GitHub connection for $owner. Connect GitHub in hPanel → Git first."
+            jq -c '[ (if type == "array" then . else (.data // []) end)[] | {provider, account_login, status} ]' installations.json
+            exit 1
+          fi
+          echo "Using Hostinger GitHub connection $uuid"
+          echo "uuid=$uuid" >> "$GITHUB_OUTPUT"
+
       - name: Start the Hostinger build
         id: start
+        env:
+          HOSTINGER_GIT_INSTALLATION: ${{ steps.git.outputs.uuid }}
         run: |
           # The API needs the build settings on every request; these match the site's saved ones.
-          body=$(jq -n             --arg owner "${GITHUB_REPOSITORY%%/*}"             --arg repo "${GITHUB_REPOSITORY#*/}"             --arg branch "$GITHUB_REF_NAME"             --arg install "$HOSTINGER_GIT_INSTALLATION"             '{
+          body=$(jq -n \
+            --arg owner "${GITHUB_REPOSITORY%%/*}" \
+            --arg repo "${GITHUB_REPOSITORY#*/}" \
+            --arg branch "$GITHUB_REF_NAME" \
+            --arg install "$HOSTINGER_GIT_INSTALLATION" \
+            '{
               node_version: 22,
               app_type: "express",
               root_directory: null,
@@ -92,7 +124,11 @@ jobs:
               source_type: "git",
               source_options: {owner: $owner, repository: $repo, branch: $branch, installation_uuid: $install}
             }')
-          status=$(curl -sS -o response.json -w "%{http_code}" -X POST "$API/nodejs/builds"             -H "Authorization: Bearer $HOSTINGER_API_TOKEN"             -H "Content-Type: application/json"             -H "Accept: application/json"             -d "$body")
+          status=$(curl -sS -o response.json -w "%{http_code}" -X POST "$API/nodejs/builds" \
+            -H "Authorization: Bearer $HOSTINGER_API_TOKEN" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json" \
+            -d "$body")
           if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
             echo "::error::Hostinger refused the build (HTTP $status): $(cat response.json)"
             exit 1
