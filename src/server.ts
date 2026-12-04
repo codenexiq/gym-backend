@@ -5,6 +5,7 @@ import { db, pool } from './db/client/index.js';
 import { runMigrations } from './db/migrate.js';
 import { seedCatalog } from './db/seeds/catalog.js';
 import { logger } from './lib/logger/index.js';
+import { mailEnabled, verifyMailer } from './lib/mailer/index.js';
 
 // No top-level await in this file: Hostinger (LiteSpeed) loads the entry file with require(),
 // which Node cannot do for a module that awaits at the top level. Startup work lives in start().
@@ -37,6 +38,15 @@ async function start() {
       // The API still works without a fresh catalog, so keep serving and report it.
       logger.error({ err: error }, 'Catalog seed failed');
     }
+  }
+
+  // Checked in the background: a wrong mail password is logged, but does not stop the API.
+  if (mailEnabled) {
+    verifyMailer()
+      .then(() => logger.info('Email sending is ready'))
+      .catch((error: unknown) => logger.error({ err: error }, 'Email login failed; codes cannot be sent'));
+  } else {
+    logger.warn('Email sending is off (SMTP_HOST not set)');
   }
 
   const server = app.listen(env.PORT, () => {

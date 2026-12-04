@@ -11,6 +11,8 @@ const defaults: Record<string, string> = {
   DB_NAME: 'gym_test',
   JWT_SECRET: 'test-secret-that-is-at-least-thirty-two-characters-long',
   LOG_LEVEL: 'silent',
+  // The tests make many wrong attempts on purpose to check the per-code lock-out.
+  AUTH_RATE_LIMIT: '1000',
 };
 
 for (const [key, value] of Object.entries(defaults)) {

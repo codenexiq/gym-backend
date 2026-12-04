@@ -1,8 +1,9 @@
-import { char, datetime, foreignKey, index, mysqlTable, uniqueIndex } from 'drizzle-orm/mysql-core';
+import { char, datetime, foreignKey, index, mysqlTable, smallint } from 'drizzle-orm/mysql-core';
 import { createdAt, foreignId, primaryId } from '../shared/index.js';
 import { users } from '../users/index.js';
 
-// Only a SHA-256 hash of the reset token is stored, never the token itself.
+// Only a SHA-256 hash of the reset code is stored, never the code itself. Codes are 4 digits, so
+// the same hash can belong to several members: a code is always looked up together with its user.
 export const passwordResetTokens = mysqlTable(
   'password_reset_tokens',
   {
@@ -11,6 +12,8 @@ export const passwordResetTokens = mysqlTable(
     tokenHash: char('token_hash', { length: 64 }).notNull(),
     expiresAt: datetime('expires_at', { mode: 'date' }).notNull(),
     usedAt: datetime('used_at', { mode: 'date' }),
+    // Wrong guesses so far; the code stops working after a few.
+    attempts: smallint('attempts', { unsigned: true }).notNull().default(0),
     createdAt: createdAt(),
   },
   (t) => [
@@ -21,7 +24,6 @@ export const passwordResetTokens = mysqlTable(
     })
       .onDelete('cascade')
       .onUpdate('cascade'),
-    uniqueIndex('uq_password_reset_tokens_token_hash').on(t.tokenHash),
     index('idx_password_reset_tokens_user_id').on(t.userId),
     index('idx_password_reset_tokens_expires_at').on(t.expiresAt),
   ],

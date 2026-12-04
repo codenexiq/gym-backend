@@ -36,6 +36,20 @@ const envSchema = z.object({
   // Turn off once email delivery is set up.
   AUTO_VERIFY_EMAIL: z.stringbool().default(false),
 
+  // Failed sign-in / code attempts allowed per IP per 15 minutes (tests raise it).
+  AUTH_RATE_LIMIT: z.coerce.number().int().positive().default(10),
+
+  // Outgoing email (verification and password-reset codes). Leave SMTP_HOST empty to disable
+  // sending; development then returns the code in the API response instead.
+  SMTP_HOST: z.string().optional(),
+  SMTP_PORT: z.coerce.number().int().positive().default(465),
+  // true for port 465 (TLS from the start), false for 587 (STARTTLS).
+  SMTP_SECURE: z.stringbool().default(true),
+  SMTP_USER: z.string().optional(),
+  SMTP_PASS: z.string().optional(),
+  // Sender shown to members, e.g. "Pulse <info@pdfgold.com>". Defaults to SMTP_USER.
+  MAIL_FROM: z.string().optional(),
+
   // Overrides the log level (default: info in production, debug elsewhere). Tests use "silent".
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).optional(),
   // Where uploaded files (profile photos) are stored. On hosting, point this outside the app

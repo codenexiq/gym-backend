@@ -31,8 +31,10 @@ export const refreshSchema = z.object({
 
 export const forgotPasswordSchema = z.object({ email });
 
+// The emailed 4-digit code, with the email it was sent to.
 export const resetPasswordSchema = z.object({
-  token: z.string().min(1),
+  email,
+  code: z.string().regex(/^\d{4}$/, 'Enter the 4-digit code'),
   password,
 });
 

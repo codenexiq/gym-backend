@@ -32,7 +32,8 @@ All settings are environment variables; see `.env.example`. On the live server:
 | `RUN_MIGRATIONS` | `true` | Applies new database migrations on start |
 | `SEED_CATALOG` | `true` | Keeps the gym-wide exercises and workouts up to date |
 | `UPLOADS_DIR` | outside the app folder | Profile photos survive redeploys |
-| `AUTO_VERIFY_EMAIL` | `true` (temporary) | New accounts skip email verification until email sending is added |
+| `SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM` | Hostinger mailbox | Sends the 4-digit sign-up and password-reset codes |
+| `AUTO_VERIFY_EMAIL` | off | Only for testing without email: new accounts start verified |
 
 ## Deployment
 
