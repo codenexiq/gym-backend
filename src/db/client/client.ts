@@ -3,8 +3,12 @@ import { drizzle } from 'drizzle-orm/mysql2';
 import { env } from '../../config/env/index.js';
 import * as schema from '../schema/index.js';
 
+// "localhost" can resolve to IPv6 (::1), which a hosting provider's MySQL user may not be allowed
+// to connect from; IPv4 loopback always works.
+const host = env.DB_HOST === 'localhost' ? '127.0.0.1' : env.DB_HOST;
+
 export const pool = mysql.createPool({
-  host: env.DB_HOST,
+  host,
   port: env.DB_PORT,
   user: env.DB_USER,
   password: env.DB_PASSWORD,
