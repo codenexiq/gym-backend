@@ -1,6 +1,7 @@
+import { sql } from 'drizzle-orm';
 import { app } from './app/index.js';
 import { env } from './config/env/index.js';
-import { pool } from './db/client/index.js';
+import { db, pool } from './db/client/index.js';
 import { runMigrations } from './db/migrate.js';
 import { seedCatalog } from './db/seeds/catalog.js';
 import { logger } from './lib/logger/index.js';
@@ -8,6 +9,15 @@ import { logger } from './lib/logger/index.js';
 // No top-level await in this file: Hostinger (LiteSpeed) loads the entry file with require(),
 // which Node cannot do for a module that awaits at the top level. Startup work lives in start().
 async function start() {
+  // Which database server the API talks to (useful after hosting changes). Not fatal on failure:
+  // the migration step below reports connection problems.
+  try {
+    const [rows] = await db.execute(sql`SELECT VERSION() AS version`);
+    logger.info(`Database server ${(rows as unknown as { version: string }[])[0]?.version ?? 'unknown'}`);
+  } catch {
+    // Reported by the migrations or the first request instead.
+  }
+
   if (env.RUN_MIGRATIONS) {
     try {
       await runMigrations();
