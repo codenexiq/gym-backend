@@ -55,6 +55,11 @@ export const forgotPassword: RequestHandler = async (req, res) => {
   res.json(body);
 };
 
+export const verifyResetCode: RequestHandler = async (req, res) => {
+  await authService.verifyResetCode(req.body.email, req.body.code);
+  res.json({ message: 'Code confirmed. Choose a new password.' });
+};
+
 export const resetPassword: RequestHandler = async (req, res) => {
   await authService.resetPassword(req.body.email, req.body.code, req.body.password);
   res.json({ message: 'Password updated. Please log in.' });

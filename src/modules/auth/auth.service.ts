@@ -190,10 +190,10 @@ export async function requestPasswordReset(
 const invalidResetCode = () => unauthorized('Invalid or expired code. Please request a new one.');
 
 /**
- * Checks the emailed code for that account and sets the new password. A code allows only a few
- * wrong guesses, so the 10,000 possible codes cannot be tried one by one. Also logs out all devices.
+ * Finds the member's active reset code and checks it. A wrong code counts as a guess, and the
+ * code stops working after a few, so the 10,000 possible codes cannot be tried one by one.
  */
-export async function resetPassword(email: string, code: string, newPassword: string): Promise<void> {
+async function checkResetCodeRow(email: string, code: string) {
   const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
   if (!user) throw invalidResetCode();
 
@@ -221,6 +221,17 @@ export async function resetPassword(email: string, code: string, newPassword: st
       ? unauthorized('Too many wrong codes. Please request a new one.')
       : unauthorized('Incorrect code. Please try again.');
   }
+  return { user, row };
+}
+
+/** Checks a reset code without using it, so the app can confirm it before asking for a password. */
+export async function verifyResetCode(email: string, code: string): Promise<void> {
+  await checkResetCodeRow(email, code);
+}
+
+/** Checks the emailed code for that account and sets the new password. Also logs out all devices. */
+export async function resetPassword(email: string, code: string, newPassword: string): Promise<void> {
+  const { user, row } = await checkResetCodeRow(email, code);
 
   const passwordHash = await hashPassword(newPassword);
   await db.update(users).set({ passwordHash }).where(eq(users.id, user.id));

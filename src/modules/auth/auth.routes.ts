@@ -7,6 +7,7 @@ import {
   refreshSchema,
   registerSchema,
   resetPasswordSchema,
+  verifyResetCodeSchema,
   verifyEmailSchema,
 } from './auth.schemas.js';
 
@@ -22,6 +23,12 @@ authRouter.post(
   authRateLimiter,
   validate({ body: forgotPasswordSchema }),
   authController.forgotPassword,
+);
+authRouter.post(
+  '/reset-password/verify-code',
+  authRateLimiter,
+  validate({ body: verifyResetCodeSchema }),
+  authController.verifyResetCode,
 );
 authRouter.post(
   '/reset-password',

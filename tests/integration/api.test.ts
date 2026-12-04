@@ -112,6 +112,16 @@ describe('API (integration)', { skip: !enabled && 'set INTEGRATION=1 with a test
     assert.ok(mail, 'a reset email was sent');
     const code = mail.subject.match(/^(\d{4}) /)![1];
 
+    // The app checks the code first (step 2), then asks for the new password (step 3).
+    const wrongCheck = await call('/api/v1/auth/reset-password/verify-code', {
+      method: 'POST',
+      auth: false,
+      body: { email, code: code === '0000' ? '1111' : '0000' },
+    });
+    assert.equal(wrongCheck.status, 401);
+    const check = await call('/api/v1/auth/reset-password/verify-code', { method: 'POST', auth: false, body: { email, code } });
+    assert.equal(check.status, 200, 'checking a code does not use it up');
+
     const reset = await call('/api/v1/auth/reset-password', {
       method: 'POST',
       auth: false,
