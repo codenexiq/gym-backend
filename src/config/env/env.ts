@@ -32,6 +32,9 @@ const envSchema = z.object({
   RUN_MIGRATIONS: z.stringbool().default(false),
   // Add/refresh the gym-wide exercises, workouts and first articles on start (never member data).
   SEED_CATALOG: z.stringbool().default(false),
+  // TEMPORARY, for testing while the server cannot send email: new accounts start verified.
+  // Turn off once email delivery is set up.
+  AUTO_VERIFY_EMAIL: z.stringbool().default(false),
   // Where uploaded files (profile photos) are stored. On hosting, point this outside the app
   // folder so a redeploy never deletes them. Default: ./uploads in the app folder.
   UPLOADS_DIR: z.string().optional(),

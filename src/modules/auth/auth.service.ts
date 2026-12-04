@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { and, eq, gt, isNull } from 'drizzle-orm';
+import { env } from '../../config/env/index.js';
 import { db } from '../../db/client/index.js';
 import { isDuplicateKeyError } from '../../db/errors.js';
 import {
@@ -70,6 +71,8 @@ export async function register(input: RegisterInput, device: DeviceContext): Pro
       email: input.email,
       passwordHash,
       fullName: input.fullName,
+      // Testing without email delivery: treat the address as verified straight away.
+      ...(env.AUTO_VERIFY_EMAIL ? { emailVerifiedAt: new Date() } : {}),
     });
     const id = Number(result[0].insertId);
     const [created] = await db.select().from(users).where(eq(users.id, id)).limit(1);
