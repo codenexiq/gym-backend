@@ -1,0 +1,43 @@
+import { app } from './app/index.js';
+import { env } from './config/env/index.js';
+import { pool } from './db/client/index.js';
+import { runMigrations } from './db/migrate.js';
+import { seedCatalog } from './db/seeds/catalog.js';
+import { logger } from './lib/logger/index.js';
+
+if (env.RUN_MIGRATIONS) {
+  try {
+    await runMigrations();
+    logger.info('Database migrations are up to date');
+  } catch (error) {
+    // Starting with an out-of-date database would only fail later in confusing ways.
+    logger.error({ err: error }, 'Database migrations failed; not starting');
+    process.exit(1);
+  }
+}
+
+if (env.SEED_CATALOG) {
+  try {
+    await seedCatalog();
+    logger.info('Workout catalog is up to date');
+  } catch (error) {
+    // The API still works without a fresh catalog, so keep serving and report it.
+    logger.error({ err: error }, 'Catalog seed failed');
+  }
+}
+
+const server = app.listen(env.PORT, () => {
+  logger.info(`API listening on port ${env.PORT} (${env.NODE_ENV})`);
+});
+
+const shutdown = (signal: string) => {
+  logger.info(`${signal} received, shutting down`);
+  server.close(async () => {
+    await pool.end();
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+};
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
